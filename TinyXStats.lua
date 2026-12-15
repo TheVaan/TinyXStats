@@ -26,6 +26,14 @@ local TSBroker = ldb:NewDataObject(AddonName, {
     })
 
 local isInFight = false
+-- Five-second rule (Classic Era, TBC, Wrath, WoW Forever): spending mana on a
+-- spell interrupts the spirit regeneration for 5 seconds, in and out of combat
+local FSR_DURATION = 5
+local FSR_MATCH_WINDOW = 0.5
+local fsrEnd = 0
+local lastMana
+local lastCastTime = -FSR_MATCH_WINDOW
+local lastManaDropTime = -FSR_MATCH_WINDOW
 local SpecChangedPause = GetTime()
 
 local backdrop = {
@@ -346,6 +354,10 @@ function TinyXStats:OnEnable()
     self:RegisterEvent("PLAYER_REGEN_ENABLED", "OnEvent")
     self:RegisterEvent("PLAYER_REGEN_DISABLED", "OnEvent")
     self:RegisterEvent("PLAYER_TALENT_UPDATE", "OnEvent")
+    if TinyXStats.Compat.HasFiveSecondRule() then
+        self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", "OnSpellcastSucceeded")
+        self:RegisterEvent("UNIT_POWER_UPDATE", "OnPowerUpdate")
+    end
 end
 
 function TinyXStats:LibSharedMedia_Registered()
@@ -393,6 +405,71 @@ function TinyXStats:OnEvent(event, arg1)
         self:Stats()
     end
 
+end
+
+-- (Re)starts the 5 seconds and refreshes the display at both ends
+function TinyXStats:StartFiveSecondRule()
+    local now = GetTime()
+    local wasActive = now < fsrEnd
+    fsrEnd = now + FSR_DURATION
+    if self.fsrTimer then
+        self:CancelTimer(self.fsrTimer)
+    end
+    self.fsrTimer = self:ScheduleTimer("Stats", FSR_DURATION + 0.1)
+    if not wasActive then
+        self:Stats()
+    end
+end
+
+-- A successful cast and a mana drop close together mean mana was spent on a
+-- spell. Both events are needed: free casts do not trigger the rule, neither
+-- do mana drains, and the order of the two events is not guaranteed.
+-- Returns false while the mana is unreadable (secret value).
+function TinyXStats:CheckManaSpent()
+    local now = GetTime()
+    local mana = TinyXStats.Compat.GetPlayerMana()
+    if not mana then
+        lastMana = nil
+        return false
+    end
+    if lastMana and mana < lastMana then
+        lastManaDropTime = now
+    end
+    lastMana = mana
+
+    if (now - lastCastTime) < FSR_MATCH_WINDOW and (now - lastManaDropTime) < FSR_MATCH_WINDOW then
+        lastCastTime = -FSR_MATCH_WINDOW
+        lastManaDropTime = -FSR_MATCH_WINDOW
+        self:StartFiveSecondRule()
+    end
+    return true
+end
+
+function TinyXStats:OnSpellcastSucceeded(event, unit, castGUID, spellID)
+    local Compat = TinyXStats.Compat
+    if Compat.IsSecret(unit) or unit ~= "player" then return end
+    lastCastTime = GetTime()
+    -- Mana unreadable: decide by the mana cost of the spell instead
+    if not self:CheckManaSpent() and Compat.SpellCostsMana(spellID) then
+        lastCastTime = -FSR_MATCH_WINDOW
+        self:StartFiveSecondRule()
+    end
+end
+
+function TinyXStats:OnPowerUpdate(event, unit, powerType)
+    local Compat = TinyXStats.Compat
+    if Compat.IsSecret(unit) or Compat.IsSecret(powerType) then return end
+    if unit == "player" and powerType == "MANA" then
+        self:CheckManaSpent()
+    end
+end
+
+-- True while the reduced ("in combat" / casting) mana regeneration applies
+local function IsCastingRegenActive()
+    if TinyXStats.Compat.HasFiveSecondRule() then
+        return GetTime() < fsrEnd
+    end
+    return isInFight
 end
 
 local function HexColor(stat)
@@ -606,6 +683,7 @@ function TinyXStats:Stats()
         end
     end
     local base, casting = TinyXStats.Compat.GetManaRegen()
+    local castingRegenActive = IsCastingRegenActive()
     base = math.floor(base * 5.0)
     casting = math.floor(casting * 5.0)
     local fr = string.format("%.2f", TinyXStats.Compat.GetPowerRegen() or 0)
@@ -746,7 +824,7 @@ function TinyXStats:Stats()
     end
     if (style.MP5auto[self.PlayerRole]) then
         SetLabel("mp5",L["MP5:"])
-        if (isInFight) then
+        if (castingRegenActive) then
             SetValues(casting.."mp5",self.db.char[spec].HighestMP5if.."mp5")
         else
             SetValues(base.."mp5",self.RString..self.db.char[spec].HighestMP5.."mp5")
